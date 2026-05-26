@@ -1,0 +1,178 @@
+{
+  "label_tables": [
+    {
+      "name": "Test2",
+      "sweep": {
+        "Pre": 0,
+        "Post": 1,
+        "Sweep": 2
+      },
+      "fixed": {
+        "Stab": 0,
+        "g_A": 0,
+        "g_B": 0
+      },
+      "labels": [
+        "Pre",
+        "Kill",
+        "Post",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "10",
+        "11",
+        "12",
+        "13"
+      ],
+      "fixed_overrides": [
+        false,
+        null,
+        false
+      ]
+    }
+  ],
+  "active_label_table": "Table 1",
+  "tabs": [
+    {
+      "name": "Clock & Cavity",
+      "plots": [
+        {
+          "key": "pmt_trace"
+        },
+        {
+          "key": "pmt_atom"
+        },
+        {
+          "key": "pmt_exc"
+        },
+        {
+          "key": "cavity_trace"
+        },
+        {
+          "key": "cavity_freq"
+        },
+        {
+          "key": "cavity_exc"
+        }
+      ]
+    },
+    {
+      "name": "Cavity",
+      "plots": [
+        {
+          "key": "cavity_trace"
+        },
+        {
+          "key": "cavity_freq"
+        },
+        {
+          "key": "cavity_trace",
+          "window_filter": [
+            "Pre",
+            "Kill",
+            "Post"
+          ]
+        },
+        {
+          "key": "cavity_freq",
+          "window_filter": [
+            "5",
+            "6",
+            "7",
+            "8"
+          ]
+        },
+        {
+          "key": "cavity_freq",
+          "window_filter": [
+            "Pre",
+            "Post"
+          ]
+        },
+        {
+          "key": "cavity_trace",
+          "window_filter": [
+            "1",
+            "2",
+            "3",
+            "4"
+          ],
+          "ylim": null
+        }
+      ]
+    },
+    {
+      "name": "Cav Fitting",
+      "plots": [
+        {
+          "key": "cavity_amp",
+          "ylim": null
+        },
+        {
+          "key": "cavity_phase"
+        }
+      ]
+    }
+  ],
+  "theme": "ggplot2",
+  "plot_settings": {
+    "pmt_atom": {
+      "ylim": [
+        0.0,
+        50.0
+      ]
+    },
+    "cavity_freq": {
+      "ylim": [
+        -10.0,
+        500000.0
+      ]
+    },
+    "cavity_trace": {
+      "xlim": [
+        0.0,
+        40.0
+      ],
+      "ylim": [
+        -0.2,
+        0.4
+      ]
+    },
+    "cavity_amp": {
+      "ylim": null
+    },
+    "pmt_trace": {
+      "xlim": [
+        0.0,
+        1.0
+      ],
+      "ylim": [
+        0.0,
+        1.0
+      ]
+    },
+    "cavity_exc": {
+      "ylim": [
+        -0.05,
+        1.0
+      ]
+    },
+    "pmt_exc": {
+      "ylim": [
+        -0.05,
+        1.0
+      ]
+    }
+  },
+  "font_size": "medium",
+  "legend_pos": "outer right",
+  "show_legend": true,
+  "legend_position": "inner_top_left",
+  "show_fit": true
+}
