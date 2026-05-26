@@ -28,6 +28,7 @@ from data_analysis.cavity_clock.MM_plotter_package import (
     process_shot_var,
 )
 from data_analysis.cavity_clock.read_data import (
+    get_conductor_params,
     get_expt,
     get_metadata,
     get_pmt_data,
@@ -74,21 +75,39 @@ THEMES = ['custom', 'plotly_dark', 'plotly', 'plotly_white',
 FONT_SIZE_PRESETS = {'small': 10, 'medium': 12, 'large': 15, 'xlarge': 18}
 
 FIT_FORMULAS = {
-    'Gaussian':       r'$A\,e^{-(x-\mu)^2/2\sigma^2}+b$',
-    'Inv. Gaussian':  r'$-A\,e^{-(x-\mu)^2/2\sigma^2}+b$',
-    'Lorentzian':     r'$A\,(\gamma/2)^2/[(x-x_0)^2+(\gamma/2)^2]+b$',
-    'Inv. Lorentzian':r'$-A\,(\gamma/2)^2/[(x-x_0)^2+(\gamma/2)^2]+b$',
-    'Rabi':           r'$A\,\mathrm{sinc}^2[w(x-x_0)]+b$',
-    'Inv. Rabi':      r'$-A\,\mathrm{sinc}^2[w(x-x_0)]+b$',
-    'Sine':           r'$A\sin(2\pi f x+\phi)+b$',
-    'Cosine':         r'$A\cos(2\pi f x+\phi)+b$',
-    'Linear':         r'$ax+b$',
-    'Exp. decay':     r'$A\,e^{-x/\tau}+b$',
-    'Local max':      r'$\mathrm{parabolic\ peak}$',
-    'Local min':      r'$\mathrm{parabolic\ min}$',
-    'Mean/Std':       r'$\bar{y},\,\sigma_y$',
+    'Gaussian':        'A·exp(-(x-μ)²/2σ²)+b',
+    'Inv. Gaussian':  '-A·exp(-(x-μ)²/2σ²)+b',
+    'Lorentzian':      'A·(γ/2)²/[(x-x₀)²+(γ/2)²]+b',
+    'Inv. Lorentzian':'-A·(γ/2)²/[(x-x₀)²+(γ/2)²]+b',
+    'Rabi':            'A·sinc²[w(x-x₀)]+b',
+    'Inv. Rabi':      '-A·sinc²[w(x-x₀)]+b',
+    'Sine':            'b + ½(1 + C·sin(2πfx+φ))',
+    'Cosine':          'b + ½(1 - C·cos(2πfx+φ))',
+    'Linear':          'ax+b',
+    'Exp. decay':      'A·exp(-x/τ)+b',
+    'Local max':       'parabolic peak',
+    'Local min':       'parabolic min',
+    'Mean/Std':        'ȳ, σ_y',
 }
 
+
+# Math operations: name → (formula label, n_traces, param_names)
+MATH_OPS = {
+    'Difference':     ('A − B',                        2, []),
+    'Scaled diff':    ('A − k·B',                      2, ['k']),
+    'Ratio':          ('A / B',                        2, []),
+    'Asymmetry':      ('(A−B)/(A+B)',                  2, []),
+    'Normalized exc': ('A/(A+B)',                      2, []),
+    'Scale + offset': ('k·A + c',                     1, ['k', 'c']),
+    'Detrend':        ('A − mean(A)',                  1, []),
+    'Running mean':   ('mean(A, N)',                   1, ['N']),
+    'Running std':    ('std(A, N)',                    1, ['N']),
+    'Z-score':        ('(A − mean) / std(A)',          1, []),
+    'Outlier clip':   ('|A−mean| > k·σ  →  NaN',      1, ['k']),
+    'Freq → N':       ('N(Δf[Hz], δc[MHz], g[kHz])',  1, ['delta_c', 'g']),
+    'Exc → φ':        ('arcsin((2(A−b)−1)/C)  [rad]', 1, ['k', 'c']),
+    'Custom':         ('expr(A, B, x)',                2, ['expr']),
+}
 
 _DARK_THEMES = {'custom', 'plotly_dark'}
 
@@ -206,6 +225,34 @@ PLOT_DEFAULTS = {
     'cavity_amp':   {'xlim': None,         'ylim': None},
 }
 
+# Dynamic panel types: key prefix → (display name, builder method name)
+# These use the format  prefix:title  so users can create many instances.
+DYNAMIC_PLOT_BUILDERS = {
+    'blank':       ('Blank / Math output',  '_build_blank_out'),
+    'correlation': ('Correlation (A vs B)', '_build_correlation'),
+    'adev':        ('Allan deviation',       '_build_adev'),
+}
+
+DYNAMIC_PLOT_DEFAULTS = {
+    'blank':       {'xlim': None, 'ylim': None},
+    'correlation': {'xlim': None, 'ylim': None},
+    'adev':        {'xlim': None, 'ylim': None},
+}
+
+
+def _key_base(key):
+    """Return the type prefix of a dynamic key (before first ':'), or the key itself."""
+    return key.split(':', 1)[0] if ':' in key else key
+
+
+def _key_label(key):
+    """Return the user title of a dynamic key (after first ':'), or None for static keys."""
+    return key.split(':', 1)[1] if ':' in key else None
+
+
+def _is_valid_plot_key(key):
+    return key in PLOT_REGISTRY or _key_base(key) in DYNAMIC_PLOT_BUILDERS
+
 
 def _range_kwargs(lim):
     """Return Plotly range kwargs for a limit setting.
@@ -242,6 +289,35 @@ def _safe_float(value):
         return float(value)
     except Exception:
         return None
+
+
+_LATEX_CHARS = frozenset('_^{}\\')
+
+
+def _latex_to_html(label):
+    """Convert LaTeX subscript/superscript notation to Plotly HTML tags."""
+    result = re.sub(r'_\{([^}]*)\}', r'<sub>\1</sub>', label)
+    result = re.sub(r'\^\{([^}]*)\}', r'<sup>\1</sup>', result)
+    result = re.sub(r'_([^{<\s])', r'<sub>\1</sub>', result)
+    result = re.sub(r'\^([^{<\s])', r'<sup>\1</sup>', result)
+    return result
+
+
+def _plotly_label(label, prefix=None):
+    """Format a label for Plotly trace names using HTML superscript/subscript."""
+    if not label:
+        return prefix or ''
+    if any(c in label for c in _LATEX_CHARS):
+        html = _latex_to_html(label)
+        return '{} {}'.format(prefix, html) if prefix else html
+    return '{} {}'.format(prefix, label) if prefix else label
+
+
+def _strip_plotly_latex(name):
+    """Strip HTML tags from a Plotly trace name for plain-text display."""
+    if name:
+        return re.sub(r'<[^>]+>', '', name)
+    return name
 
 
 def gaussian(x, mu, sig, a, b):
@@ -304,8 +380,9 @@ def fixed_fit(t, b):
     return 0.0 * t + b
 
 
-def sine(x, A, f, phi, b):
-    return A * np.sin(2 * np.pi * f * np.asarray(x, dtype=float) + phi) + b
+def ramsey_fringe(x, C, f, phi, b):
+    """Ramsey fringe: b + 0.5*(1 - C*cos(2πfx + φ)).  C > 0 is contrast."""
+    return b + 0.5 * (1.0 - C * np.cos(2 * np.pi * f * np.asarray(x, dtype=float) + phi))
 
 
 class CavityClockState:
@@ -330,6 +407,8 @@ class CavityClockState:
 
         # ── Experiment / sequence ────────────────────────────────────────────
         self.expt = 'Waiting for updates'
+        self.b_load = None
+        self.t_dark = None
         self.sweep = None
         self.seq = None
         self.shot_counter = 0
@@ -386,6 +465,7 @@ class CavityClockState:
         self.layout_config: dict = self._load_layout()
         self.window_labels: dict = self._resolve_window_labels(None)
         self.fixed_overrides: dict = self._resolve_fixed_overrides()
+        self.math_traces = list(self.layout_config.get('math_traces', []))
 
     @property
     def tab_names(self):
@@ -403,6 +483,8 @@ class CavityClockState:
 
     def save_layout(self, config):
         with self.lock:
+            # Preserve math_traces — they are managed separately and may not be in the draft.
+            config['math_traces'] = list(self.math_traces)
             self.layout_config = config
             self.window_labels = self._resolve_window_labels(self.cavity_fixed_ixs)
             self.fixed_overrides = self._resolve_fixed_overrides()
@@ -495,10 +577,13 @@ class CavityClockState:
         return CAVITY_COLORS[idx % len(CAVITY_COLORS)]
 
     def _plot_display_title(self, key, plot_item):
-        base = PLOT_REGISTRY[key][0]
+        lbl = _key_label(key)
+        if lbl is not None:
+            return lbl  # Dynamic panel — user-defined title
+        base = PLOT_REGISTRY.get(key, (key,))[0]
         wf = plot_item.get('window_filter') if isinstance(plot_item, dict) else None
         if wf:
-            return '{} [{}]'.format(base, ', '.join(str(l) for l in wf))
+            return '{} [{}]'.format(base, ', '.join(_plotly_label(str(l)) for l in wf))
         return base
 
     def sequence_display(self):
@@ -536,12 +621,13 @@ class CavityClockState:
             return rows, self.sweep
 
     def get_plot_settings(self, key, plot_item=None):
-        defaults = dict(PLOT_DEFAULTS.get(key, {}))
+        base = _key_base(key)
+        defaults = dict(PLOT_DEFAULTS.get(key) or DYNAMIC_PLOT_DEFAULTS.get(base, {}))
         ps = self.layout_config.get('plot_settings', {})
         global_overrides = ps.get(key, {}) if isinstance(ps, dict) else {}
         result = {**defaults, **global_overrides}
         if isinstance(plot_item, dict):
-            for lk in ('xlim', 'ylim', 'ylim2'):
+            for lk in ('xlim', 'ylim', 'ylim2', 'a_key', 'b_key', 'tau0'):
                 if lk in plot_item:
                     result[lk] = plot_item[lk]
         return result
@@ -673,6 +759,13 @@ class CavityClockState:
         shot_num, x = get_metadata(path, ax_name=self.x_ax)
         if x is None:
             x = shot_num
+
+        cparams = get_conductor_params(
+            path, ['sequencer.bLoad', 'sequencer.t_dark'])
+        if 'sequencer.bLoad' in cparams:
+            self.b_load = cparams['sequencer.bLoad']
+        if 'sequencer.t_dark' in cparams:
+            self.t_dark = cparams['sequencer.t_dark']
 
         gnd, exc, background, ts = get_pmt_data(path)
         ts_ms = np.asarray(ts) * 1e3
@@ -843,28 +936,49 @@ class CavityClockState:
 
                 record = update.get('record', {})
                 processed_record = False
+                record_errors = []
                 if isinstance(record, dict):
                     clock_path = record.get('clock_pico')
                     cavity_path = record.get('cavity_probe_pico')
                     if clock_path is not None:
                         self.last_clock_path = local_path(clock_path)
                         if self._path_is_ready(self.last_clock_path):
-                            self._process_clock_record(self.last_clock_path)
-                            processed_record = True
+                            try:
+                                self._process_clock_record(self.last_clock_path)
+                                processed_record = True
+                            except Exception as exc:
+                                tb = traceback.format_exc()
+                                record_errors.append(('clock', exc, tb))
+                                self._append_error_locked(exc, tb)
                         else:
                             self.message = 'Waiting for clock file: {}'.format(
                                 self.last_clock_path)
                     if cavity_path is not None:
                         self.last_cavity_path = local_path(cavity_path)
                         if self._path_is_ready(self.last_cavity_path):
-                            self._process_cavity_record(self.last_cavity_path)
-                            processed_record = True
+                            try:
+                                self._process_cavity_record(self.last_cavity_path)
+                                processed_record = True
+                            except Exception as exc:
+                                tb = traceback.format_exc()
+                                record_errors.append(('cavity', exc, tb))
+                                self._append_error_locked(exc, tb)
                         else:
                             self.message = 'Waiting for cavity file: {}'.format(
                                 self.last_cavity_path)
 
-                self.last_error = ''
-                if processed_record and self.expt and not self.expt.isnumeric():
+                if record_errors:
+                    source, exc, tb = record_errors[-1]
+                    self.last_error = tb
+                    self.message = '{} update error: {}'.format(source, exc)
+                else:
+                    self.last_error = ''
+                if (
+                    processed_record
+                    and not record_errors
+                    and self.expt
+                    and not self.expt.isnumeric()
+                ):
                     self.message = 'Live: {}'.format(self.expt)
                 self._touch()
             except Exception as exc:
@@ -1033,19 +1147,21 @@ class CavityClockState:
             freqs = np.fft.rfftfreq(N, d=dx)
             fft_mag = np.abs(np.fft.rfft(y - np.mean(y)))
             f_guess = float(freqs[np.argmax(fft_mag[1:]) + 1]) if N > 2 else 1.0 / x_range
-            phi0 = 0.0 if fit_label == 'Sine' else np.pi / 2
-            p0 = [y_range / 2, f_guess, phi0, float(np.mean(y))]
+            # Sine: b + 0.5*(1 + C*sin(...)) = b + 0.5*(1 - C*cos(... + π/2))
+            phi0 = np.pi / 2 if fit_label == 'Sine' else 0.0
+            C_guess = min(abs(y_range) * 2.0, 2.0)
+            p0 = [C_guess, f_guess, phi0, float(np.mean(y))]
             f_nyq = 0.5 / dx if dx > 0 else np.inf
             popt, _ = curve_fit(
-                sine, x, y, p0=p0, maxfev=10000,
-                bounds=([-amp_bound, 1e-30, -np.inf, off_lo],
-                        [amp_bound, f_nyq * 2, np.inf, off_hi]),
+                ramsey_fringe, x, y, p0=p0, maxfev=10000,
+                bounds=([1e-6, 1e-30, -2 * np.pi, off_lo],
+                        [np.inf, f_nyq * 2, 2 * np.pi, off_hi]),
             )
             period = 1.0 / abs(popt[1]) if popt[1] != 0 else np.inf
             fit_x = np.linspace(xlo, xhi, 400)
-            title = 'f={:.4g}<br>T={:.4g}<br>A={:.3g}<br>φ={:.3g}'.format(
+            title = 'f={:.4g}<br>T={:.4g}<br>C={:.3g}<br>φ={:.3g} rad'.format(
                 popt[1], period, popt[0], popt[2])
-            return {'x': fit_x, 'y': sine(fit_x, *popt), 'title': title}
+            return {'x': fit_x, 'y': ramsey_fringe(fit_x, *popt), 'title': title}
 
         if fit_label == 'Mean/Std':
             mean = float(np.mean(y))
@@ -1058,6 +1174,16 @@ class CavityClockState:
 
     def _get_trace_xy(self, plot_key, trace_idx):
         """Return (x_list, y_list) for the given plot key and trace index."""
+        if isinstance(trace_idx, str) and trace_idx.startswith('math:'):
+            name = trace_idx[5:]
+            mt = next((m for m in self.math_traces if m['name'] == name), None)
+            if mt is None:
+                return None, None
+            try:
+                xa, y = self._compute_math_result(mt, self._get_raw_sources())
+                return xa.tolist(), y.tolist()
+            except Exception:
+                return None, None
         if plot_key == 'pmt_exc':
             return self.pmt_exc_x, self.pmt_exc_y
         if plot_key == 'cavity_exc':
@@ -1107,6 +1233,13 @@ class CavityClockState:
                 if not self._effective_is_fixed(i):
                     label = self.window_labels.get(i) or 'Cav amp {}'.format(i)
                     targets.append({'plot_key': 'cavity_amp', 'trace_idx': i, 'label': label})
+        for mt in self.math_traces:
+            if mt.get('enabled', True):
+                targets.append({
+                    'plot_key': mt['plot_key'],
+                    'trace_idx': 'math:' + mt['name'],
+                    'label': '[M] ' + mt['name'],
+                })
         return targets
 
     def do_fit(self, plot_key, trace_idx, fit_label=None):
@@ -1151,7 +1284,7 @@ class CavityClockState:
         raw_plots = tabs[tab_index].get('plots', [])
         plots = [p for p in
                  (_normalize_plot_item(item) for item in raw_plots)
-                 if p is not None and p.get('key') in PLOT_REGISTRY]
+                 if p is not None and _is_valid_plot_key(p.get('key', ''))]
         n = len(plots)
         if n == 0:
             return go.Figure()
@@ -1174,13 +1307,20 @@ class CavityClockState:
 
         for idx, plot_item in enumerate(plots):
             key = plot_item['key']
+            base = _key_base(key)
             r = idx // ncols + 1
             c = idx % ncols + 1
             legend_name = 'legend' if idx == 0 else 'legend{}'.format(idx + 1)
             settings = self.get_plot_settings(key, plot_item)
             window_filter = plot_item.get('window_filter')  # None = show all
-            getattr(self, PLOT_REGISTRY[key][1])(
-                fig, r, c, legend_name, settings, window_filter=window_filter)
+            if base in DYNAMIC_PLOT_BUILDERS:
+                builder_name = DYNAMIC_PLOT_BUILDERS[base][1]
+                getattr(self, builder_name)(
+                    fig, r, c, legend_name, settings,
+                    window_filter=window_filter, plot_key=key)
+            else:
+                getattr(self, PLOT_REGISTRY[key][1])(
+                    fig, r, c, legend_name, settings, window_filter=window_filter)
 
         self._hide_empty_subplots(fig, n, ncols, nrows)
         self._style_figure_base(fig, nrows=nrows)
@@ -1212,6 +1352,7 @@ class CavityClockState:
         fig.update_yaxes(title_text='PMT voltage', row=row, col=col, **_range_kwargs(ylim))
 
     def _build_pmt_atom(self, fig, row, col, legend_name, settings, window_filter=None):
+        self._render_fit_overlays_for_plot(fig, 'pmt_atom', row, col, legend_name)
         if self.pmt_x:
             for name, y, color in [
                 ('ground', self.pmt_g, PMT_COLORS['gnd']),
@@ -1228,18 +1369,19 @@ class CavityClockState:
                     ),
                     row=row, col=col,
                 )
-        self._render_fit_overlays_for_plot(fig, 'pmt_atom', row, col, legend_name)
         xlim, ylim = settings.get('xlim'), settings.get('ylim')
+        self._render_math_traces_for_plot(fig, 'pmt_atom', row, col, legend_name)
         fig.update_xaxes(title_text=self._x_label(), row=row, col=col, **_range_kwargs(xlim))
         rng = _range_kwargs(ylim)
         fig.update_yaxes(title_text='Atom number', row=row, col=col,
                          **(rng if rng else {'rangemode': 'tozero'}))
 
     def _build_pmt_exc(self, fig, row, col, legend_name, settings, window_filter=None):
+        self._render_fit_overlays_for_plot(fig, 'pmt_exc', row, col, legend_name)
         self._add_excitation_plot(
             fig, self.pmt_exc_x, self.pmt_exc_y, 'pmt_exc',
             row=row, col=col, legend_name=legend_name)
-        self._render_fit_overlays_for_plot(fig, 'pmt_exc', row, col, legend_name)
+        self._render_math_traces_for_plot(fig, 'pmt_exc', row, col, legend_name)
         xlim, ylim = settings.get('xlim'), settings.get('ylim')
         fig.update_xaxes(title_text=self._x_label(), row=row, col=col, **_range_kwargs(xlim))
         fig.update_yaxes(title_text='Excitation fraction', row=row, col=col, **_range_kwargs(ylim))
@@ -1262,7 +1404,7 @@ class CavityClockState:
                         y=_to_list(np.asarray(y)[::step]),
                         mode='markers',
                         marker=self._dot(color, opacity=0.25),
-                        name='Raw {}'.format(display_name),
+                        name=_plotly_label(display_name, 'Raw'),
                         legend=legend_name,
                         showlegend=False,
                     ),
@@ -1280,7 +1422,7 @@ class CavityClockState:
                         y=_to_list(fit['y']),
                         mode='lines',
                         line={'width': 2, 'color': color},
-                        name='Fit {}'.format(display_name),
+                        name=_plotly_label(display_name, 'Fit'),
                         legend=legend_name,
                     ),
                     row=row, col=col,
@@ -1290,6 +1432,7 @@ class CavityClockState:
         fig.update_yaxes(title_text='Homodyne voltage', row=row, col=col, **_range_kwargs(ylim))
 
     def _build_cavity_freq(self, fig, row, col, legend_name, settings, window_filter=None):
+        self._render_fit_overlays_for_plot(fig, 'cavity_freq', row, col, legend_name)
         if self.cavity_x and self.cavity_dfs:
             arr = np.asarray(self.cavity_dfs)
             for i in np.arange(arr.shape[1]):
@@ -1305,16 +1448,16 @@ class CavityClockState:
                         y=_to_list(arr[:, i]),
                         mode='markers',
                         marker=self._marker(color, opacity=.85),
-                        name=display_name,
+                        name=_plotly_label(display_name),
                         legend=legend_name,
                     ),
                     row=row, col=col,
                     secondary_y=is_fixed,
                 )
-        self._render_fit_overlays_for_plot(fig, 'cavity_freq', row, col, legend_name)
         xlim = settings.get('xlim')
         ylim = settings.get('ylim')
         ylim2 = settings.get('ylim2')
+        self._render_math_traces_for_plot(fig, 'cavity_freq', row, col, legend_name)
         fig.update_xaxes(title_text=self._x_label(), row=row, col=col, **_range_kwargs(xlim))
         fig.update_yaxes(title_text='Delta freq, sweep', row=row, col=col, secondary_y=False,
                          **_range_kwargs(ylim))
@@ -1322,10 +1465,11 @@ class CavityClockState:
                          **_range_kwargs(ylim2))
 
     def _build_cavity_exc(self, fig, row, col, legend_name, settings, window_filter=None):
+        self._render_fit_overlays_for_plot(fig, 'cavity_exc', row, col, legend_name)
         self._add_excitation_plot(
             fig, self.cavity_exc_x, self.cavity_exc_y, 'cavity_exc',
             row=row, col=col, legend_name=legend_name)
-        self._render_fit_overlays_for_plot(fig, 'cavity_exc', row, col, legend_name)
+        self._render_math_traces_for_plot(fig, 'cavity_exc', row, col, legend_name)
         xlim, ylim = settings.get('xlim'), settings.get('ylim')
         fig.update_xaxes(title_text=self._x_label(), row=row, col=col, **_range_kwargs(xlim))
         fig.update_yaxes(title_text='Excitation fraction', row=row, col=col, **_range_kwargs(ylim))
@@ -1350,6 +1494,7 @@ class CavityClockState:
 
     def _build_cavity_fit_param(self, fig, row, col, legend_name, settings,
                                 data, ylabel, plot_key, window_filter=None):
+        self._render_fit_overlays_for_plot(fig, plot_key, row, col, legend_name)
         if self.cavity_x and data:
             arr = np.asarray(data)
             n_traces = arr.shape[1]
@@ -1371,16 +1516,104 @@ class CavityClockState:
                         y=_to_list(col_data[valid]),
                         mode='markers',
                         marker=self._marker(color, opacity=.85),
-                        name=display_name,
+                        name=_plotly_label(display_name),
                         legend=legend_name,
                     ),
                     row=row, col=col,
                 )
-        self._render_fit_overlays_for_plot(fig, plot_key, row, col, legend_name)
+        self._render_math_traces_for_plot(fig, plot_key, row, col, legend_name)
         xlim, ylim = settings.get('xlim'), settings.get('ylim')
         fig.update_xaxes(title_text=self._x_label(), row=row, col=col, **_range_kwargs(xlim))
         fig.update_yaxes(title_text=ylabel, row=row, col=col,
                          **_range_kwargs(ylim))
+
+    def _build_blank_out(self, fig, row, col, legend_name, settings,
+                         window_filter=None, plot_key='blank'):
+        """Blank panel — shows math traces and fit overlays targeted at this key."""
+        self._render_fit_overlays_for_plot(fig, plot_key, row, col, legend_name)
+        self._render_math_traces_for_plot(fig, plot_key, row, col, legend_name)
+        xlim, ylim = settings.get('xlim'), settings.get('ylim')
+        ylabel = _key_label(plot_key) or 'Value'
+        fig.update_xaxes(title_text=self._x_label(), row=row, col=col, **_range_kwargs(xlim))
+        fig.update_yaxes(title_text=ylabel, row=row, col=col, **_range_kwargs(ylim))
+
+    def _build_correlation(self, fig, row, col, legend_name, settings,
+                           window_filter=None, plot_key='correlation'):
+        """Scatter of source A (y-axis) vs source B (x-axis)."""
+        self._render_fit_overlays_for_plot(fig, plot_key, row, col, legend_name)
+        sources = self._get_raw_sources()
+        a_key = settings.get('a_key')
+        b_key = settings.get('b_key')
+        a_src = sources.get(a_key) if a_key else None
+        b_src = sources.get(b_key) if b_key else None
+        if a_src and b_src:
+            xa = np.asarray(a_src['x'])
+            xb = np.asarray(b_src['x'])
+            ya = np.asarray(a_src['y'], dtype=float)
+            yb = np.asarray(b_src['y'], dtype=float)
+            common = np.intersect1d(xa, xb)
+            if len(common):
+                y_plot = ya[np.isin(xa, common)]
+                x_plot = yb[np.isin(xb, common)]
+            else:
+                n = min(len(ya), len(yb))
+                y_plot, x_plot = ya[:n], yb[:n]
+            valid = np.isfinite(x_plot) & np.isfinite(y_plot)
+            if np.any(valid):
+                fig.add_trace(
+                    go.Scatter(
+                        x=_to_list(x_plot[valid]),
+                        y=_to_list(y_plot[valid]),
+                        mode='markers',
+                        marker=self._marker(CAVITY_COLORS[0]),
+                        name='{} vs {}'.format(a_src['label'], b_src['label']),
+                        legend=legend_name,
+                    ),
+                    row=row, col=col,
+                )
+        self._render_math_traces_for_plot(fig, plot_key, row, col, legend_name)
+        xlim, ylim = settings.get('xlim'), settings.get('ylim')
+        x_lbl = b_src['label'] if b_src else 'B'
+        y_lbl = a_src['label'] if a_src else 'A'
+        fig.update_xaxes(title_text=x_lbl, row=row, col=col, **_range_kwargs(xlim))
+        fig.update_yaxes(title_text=y_lbl, row=row, col=col, **_range_kwargs(ylim))
+
+    def _build_adev(self, fig, row, col, legend_name, settings,
+                    window_filter=None, plot_key='adev'):
+        """Allan deviation of a chosen source."""
+        import allantools
+        self._render_fit_overlays_for_plot(fig, plot_key, row, col, legend_name)
+        sources = self._get_raw_sources()
+        a_key = settings.get('a_key')
+        a_src = sources.get(a_key) if a_key else None
+        if a_src:
+            y = np.asarray(a_src['y'], dtype=float)
+            y = y[np.isfinite(y)]
+            if len(y) >= 4:
+                tau0 = float(settings.get('tau0', 1.0))
+                try:
+                    taus, adev, _, _ = allantools.oadev(
+                        y, rate=1.0 / tau0, data_type='freq', taus='all')
+                    fig.add_trace(
+                        go.Scatter(
+                            x=_to_list(taus),
+                            y=_to_list(adev),
+                            mode='lines+markers',
+                            marker={'size': 5},
+                            line={'width': 1.5},
+                            name=a_src['label'],
+                            legend=legend_name,
+                        ),
+                        row=row, col=col,
+                    )
+                except Exception:
+                    pass
+        self._render_math_traces_for_plot(fig, plot_key, row, col, legend_name)
+        xlim, ylim = settings.get('xlim'), settings.get('ylim')
+        fig.update_xaxes(title_text='Averaging time (s)', type='log',
+                         row=row, col=col, **_range_kwargs(xlim))
+        fig.update_yaxes(title_text='Allan dev', type='log',
+                         row=row, col=col, **_range_kwargs(ylim))
 
     # ── shared helpers ───────────────────────────────────────────────────────
 
@@ -1451,6 +1684,193 @@ class CavityClockState:
             )
             n_lines = title.count('<br>') + 1
             ann_y += y_step * n_lines
+
+    # ── Math trace methods ────────────────────────────────────────────────────
+
+    def _get_raw_sources(self):
+        """Return dict {key: {key,label,x,y}} for original (non-math) data."""
+        out = {}
+        if self.pmt_x:
+            for name, y in [('PMT ground', self.pmt_g),
+                             ('PMT excited', self.pmt_e),
+                             ('PMT total', self.pmt_atom)]:
+                k = 'pmt_atom:{}'.format(name)
+                out[k] = {'key': k, 'label': name,
+                           'x': list(self.pmt_x), 'y': _to_list(y)}
+        if self.pmt_exc_x:
+            out['pmt_exc:0'] = {'key': 'pmt_exc:0', 'label': 'PMT excitation',
+                                 'x': list(self.pmt_exc_x), 'y': _to_list(self.pmt_exc_y)}
+        if self.cavity_x and self.cavity_dfs:
+            arr = np.asarray(self.cavity_dfs)
+            for i in range(arr.shape[1]):
+                lbl = self.window_labels.get(i) or 'Cav freq {}'.format(i)
+                k = 'cavity_freq:{}'.format(i)
+                out[k] = {'key': k, 'label': lbl,
+                           'x': list(self.cavity_x), 'y': arr[:, i].tolist()}
+        if self.cavity_exc_x:
+            out['cavity_exc:0'] = {'key': 'cavity_exc:0', 'label': 'Cavity excitation',
+                                    'x': list(self.cavity_exc_x), 'y': _to_list(self.cavity_exc_y)}
+        if self.cavity_x and self.cavity_amps:
+            arr = np.asarray(self.cavity_amps)
+            for i in range(arr.shape[1]):
+                if self._effective_is_fixed(i):
+                    continue
+                lbl = (self.window_labels.get(i) or 'Cav amp {}'.format(i)) + ' amp'
+                k = 'cavity_amp:{}'.format(i)
+                out[k] = {'key': k, 'label': lbl,
+                           'x': list(self.cavity_x), 'y': arr[:, i].tolist()}
+        if self.cavity_x and self.cavity_phases:
+            arr = np.asarray(self.cavity_phases)
+            for i in range(arr.shape[1]):
+                if self._effective_is_fixed(i):
+                    continue
+                lbl = (self.window_labels.get(i) or 'Cav phase {}'.format(i)) + ' phase'
+                k = 'cavity_phase:{}'.format(i)
+                out[k] = {'key': k, 'label': lbl,
+                           'x': list(self.cavity_x), 'y': arr[:, i].tolist()}
+        return out
+
+    def get_math_sources(self):
+        """Return list of source dicts for the UI trace selectors (raw sources only)."""
+        return list(self._get_raw_sources().values())
+
+    def _compute_math_result(self, recipe, sources):
+        """Compute (xa, y) arrays from a recipe dict and a sources dict."""
+        op = recipe['op']
+        src_a = sources.get(recipe.get('a_key', ''))
+        if src_a is None:
+            raise ValueError('Source A not found')
+        xa = np.asarray(src_a['x'], dtype=float)
+        ya = np.asarray(src_a['y'], dtype=float)
+
+        formula, n_traces, _ = MATH_OPS.get(op, ('', 1, []))
+        yb = None
+        if n_traces == 2:
+            src_b = sources.get(recipe.get('b_key', ''))
+            if src_b is None:
+                raise ValueError('Source B not found')
+            xb = np.asarray(src_b['x'], dtype=float)
+            yb = np.asarray(src_b['y'], dtype=float)
+            if not np.array_equal(xa, xb):
+                yb = np.interp(xa, xb, yb)
+
+        k = float(recipe.get('k', 1.0))
+        c = float(recipe.get('c', 0.0))
+        N = max(1, int(recipe.get('N_window', 5)))
+
+        if op == 'Difference':
+            y = ya - yb
+        elif op == 'Scaled diff':
+            y = ya - k * yb
+        elif op == 'Ratio':
+            y = ya / yb
+        elif op == 'Asymmetry':
+            y = (ya - yb) / (ya + yb)
+        elif op == 'Normalized exc':
+            y = ya / (ya + yb)
+        elif op == 'Scale + offset':
+            y = k * ya + c
+        elif op == 'Detrend':
+            y = ya - np.mean(ya)
+        elif op == 'Running mean':
+            y = np.convolve(ya, np.ones(N) / N, mode='same')
+        elif op == 'Running std':
+            y = np.array([np.std(ya[max(0, i - N // 2): i + N // 2 + 1])
+                          for i in range(len(ya))])
+        elif op == 'Z-score':
+            s = np.std(ya)
+            y = (ya - np.mean(ya)) / s if s > 0 else np.zeros_like(ya)
+        elif op == 'Outlier clip':
+            mean, s = np.mean(ya), np.std(ya)
+            y = np.where(np.abs(ya - mean) > k * s, np.nan, ya)
+        elif op == 'Freq → N':
+            dc_MHz = float(recipe.get('delta_c', 8.0))
+            g_kHz = float(recipe.get('g_kHz', 5.7))
+            # N = f*dc_MHz/(g_kHz²) * (1 + 0.5*f/(dc_MHz*1e6))  (f in Hz)
+            y = ya * dc_MHz / (g_kHz ** 2) * (1.0 + 0.5 * ya / (dc_MHz * 1e6))
+        elif op == 'Exc → φ':
+            # Pe = b + 0.5*(1 + C*sin(φ))  →  φ = arcsin((2*(Pe-b)-1)/C)
+            # Pe~0.5, b=0 → φ~0
+            C = k if k != 0 else 1.0
+            arg = np.clip((2.0 * (ya - c) - 1.0) / C, -1.0, 1.0)
+            y = np.arcsin(arg)
+        elif op == 'Custom':
+            ns = {'A': ya, 'B': yb if yb is not None else ya, 'x': xa, 'np': np}
+            y = np.asarray(eval(str(recipe.get('expr', 'A')),
+                                {'__builtins__': {}}, ns), dtype=float)
+        else:
+            raise ValueError('Unknown op: {}'.format(op))
+
+        return xa, y
+
+    def compute_math_trace(self, op, a_key, b_key, k, c, N, expr,
+                           name, plot_key, delta_c=8.0, g_kHz=5.7,
+                           a_label='', b_label=''):
+        """Validate the recipe now, then store it (result computed live at render)."""
+        sources = self._get_raw_sources()
+        recipe = {
+            'name': name, 'plot_key': plot_key, 'op': op,
+            'a_key': a_key, 'b_key': b_key,
+            'k': float(k), 'c': float(c), 'N_window': max(1, int(N)),
+            'expr': str(expr),
+            'delta_c': float(delta_c), 'g_kHz': float(g_kHz),
+            'enabled': True,
+            'a_label': a_label, 'b_label': b_label,
+        }
+        self._compute_math_result(recipe, sources)   # raises if invalid
+        with self.lock:
+            self.math_traces = [mt for mt in self.math_traces if mt['name'] != name]
+            self.math_traces.append(recipe)
+        self._save_math_to_layout()
+
+    def toggle_math_trace(self, name):
+        with self.lock:
+            for mt in self.math_traces:
+                if mt['name'] == name:
+                    mt['enabled'] = not mt.get('enabled', True)
+                    break
+        self._save_math_to_layout()
+
+    def remove_math_trace(self, name):
+        with self.lock:
+            self.math_traces = [mt for mt in self.math_traces if mt['name'] != name]
+        self._save_math_to_layout()
+
+    def clear_math_traces(self):
+        with self.lock:
+            self.math_traces = []
+        self._save_math_to_layout()
+
+    def _save_math_to_layout(self):
+        with self.lock:
+            self.layout_config['math_traces'] = list(self.math_traces)
+        try:
+            with open(LAYOUT_CONFIG_PATH, 'w') as f:
+                json.dump(self.layout_config, f, indent=2)
+        except Exception as exc:
+            print('Failed to save math traces: {}'.format(exc))
+
+    def _render_math_traces_for_plot(self, fig, plot_key, row, col, legend_name):
+        """Recompute and overlay math traces live onto the figure."""
+        sources = self._get_raw_sources()
+        for mt in self.math_traces:
+            if mt['plot_key'] != plot_key or not mt.get('enabled', True):
+                continue
+            try:
+                xa, y = self._compute_math_result(mt, sources)
+            except Exception:
+                continue
+            fig.add_trace(
+                go.Scatter(
+                    x=self._scaled_x(xa.tolist()),
+                    y=y.tolist(),
+                    mode='markers',
+                    marker={'size': 7, 'symbol': 'diamond', 'line': {'width': 0}},
+                    name=_plotly_label(mt['name'], '[M]'),
+                    legend=legend_name,
+                ),
+                row=row, col=col,
+            )
 
     def _trace_color(self, index, total):
         if index == total - 1:
@@ -1596,6 +2016,8 @@ class CavityClockState:
                 'last_clock_path': self.last_clock_path,
                 'last_cavity_path': self.last_cavity_path,
                 'expt': self.expt,
+                'b_load': '' if self.b_load is None else str(self.b_load),
+                't_dark': '' if self.t_dark is None else str(self.t_dark),
                 'shot_counter': self.shot_counter,
                 'counter_thresh': self.counter_thresh,
                 'x_label': self.labels[self.x_mode_index],
@@ -1692,7 +2114,7 @@ def allow_nicegui_without_process_pool():
 # ── Module-level constants (extracted from build_page) ────────────────────────
 
 _CFG_CARD = ('background:var(--cc-bg-card);border:1px solid var(--cc-border);'
-             'margin-bottom:10px;padding:12px;border-radius:4px;')
+             'margin-bottom:6px;padding:8px 10px;border-radius:4px;')
 _POSITIONS = ['inner_top_left', 'inner_top_right', 'inner_bottom_left', 'inner_bottom_right']
 _POS_LABELS = {
     'inner_top_left': 'TL', 'inner_top_right': 'TR',
@@ -1716,6 +2138,7 @@ class _PageContext:
         # per-client scalars
         self.configure_active = False
         self.fit_panel_active = False
+        self.math_panel_active = False
         self.show_legend_panel = False
         self.local_active_tab = 0
         self.cfg_active_tab = 'layout'
@@ -1737,6 +2160,8 @@ class _PageContext:
         self.legend_panel_el = None
         self.configure_panel_el = None
         self.fit_panel_el = None
+        self.math_panel_el = None
+        self.math_panel_btn = None
         self.plot_ref: dict = {}
         self.status_label = None
         self.x_select = None
@@ -1762,6 +2187,19 @@ class _PageContext:
         self.cfg_style = None
         self.cfg_label_tables = None
         self.cfg_tabs = None
+        self.math_panel_content = None
+        # math form state
+        self._math_op = 'Difference'
+        self._math_a_key = None
+        self._math_b_key = None
+        self._math_k = 1.0
+        self._math_c = 0.0
+        self._math_N = 5
+        self._math_expr = 'A - B'
+        self._math_name = 'math1'
+        self._math_plot_key = 'pmt_atom'
+        self._math_delta_c = 8.0
+        self._math_g_kHz = 5.7
         # Handlers (populated by _setup_* functions)
         self._rebuild_tab_bar = None
         self._select_tab = None
@@ -1769,6 +2207,9 @@ class _PageContext:
         self._close_configure = None
         self._open_fit_panel = None
         self._close_fit_panel = None
+        self._open_math_panel = None
+        self._close_math_panel = None
+        self._toggle_math_panel = None
         self._save_configure = None
         self._build_cfg_tab_bar = None
         self._select_cfg_tab = None
@@ -1886,7 +2327,7 @@ def _add_page_css():
             background: var(--cc-bg-panel);
             border: 1px solid var(--cc-border);
             border-radius: 4px;
-            padding: 16px;
+            padding: 10px;
             overflow-y: auto;
             max-height: 860px;
         }
@@ -2112,12 +2553,6 @@ def _add_page_css():
             color: var(--cc-text-faint) !important;
         }
     ''')
-    ui.add_head_html(
-        '<link rel="stylesheet"'
-        ' href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">'
-        '<script defer'
-        ' src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>'
-    )
 
 
 def _build_topbar(ctx):
@@ -2282,17 +2717,55 @@ def _setup_cfg_global_lims(ctx):
         cfg = ctx.draft_config
         if cfg is None:
             return
+        _COL = ('display:grid;'
+                'grid-template-columns:130px 114px 114px 114px 114px 114px 114px;'
+                'gap:2px 4px;align-items:center;')
+        _HDR = 'font-size:10px;color:var(--cc-text-muted);text-align:center;padding-bottom:2px;'
+        _LBL = ('font-size:11px;color:var(--cc-text-dim);overflow:hidden;'
+                'text-overflow:ellipsis;white-space:nowrap;padding-right:2px;')
         with ui.card().classes('w-full').style(_CFG_CARD):
             ui.label('Global Axis Limits').style(
-                'font-size:14px;font-weight:700;margin-bottom:6px;')
-            ui.label(
-                'Applied to all plots of that type unless overridden per-plot.'
-            ).style('font-size:11px;color:var(--cc-text-muted);margin-bottom:10px;')
+                'font-size:13px;font-weight:700;margin-bottom:4px;')
+            with ui.element('div').style(
+                    _COL + 'border-bottom:1px solid var(--cc-border-weak);'
+                    'padding-bottom:2px;margin-bottom:3px;'):
+                ui.element('div')
+                for h in ['X min', 'X max', 'Y min', 'Y max', 'Y2 min', 'Y2 max']:
+                    ui.label(h).style(_HDR)
             for key, (title, _) in PLOT_REGISTRY.items():
-                with ui.expansion(title).classes('w-full').style('margin-top:4px;'):
-                    extra = [('ylim2', 'Y2')] if key == 'cavity_freq' else []
-                    for sn, lbl in [('xlim', 'X'), ('ylim', 'Y')] + extra:
-                        ctx._global_lim_row(key, sn, lbl)
+                has_y2 = key == 'cavity_freq'
+                per_key = (cfg.get('plot_settings') or {}).get(key, {})
+
+                def _mk(k, s, ix):
+                    def _cb(e):
+                        ps = ctx.draft_config.setdefault('plot_settings', {})
+                        per = ps.setdefault(k, {})
+                        lst = list(per[s]) if isinstance(per.get(s), list) else [None, None]
+                        lst[ix] = e.value
+                        per[s] = lst if any(v is not None for v in lst) else None
+                    return _cb
+
+                with ui.element('div').style(_COL + 'margin-bottom:1px;'):
+                    ui.label(title).style(_LBL)
+                    for sn in ['xlim', 'ylim']:
+                        cur = per_key.get(sn)
+                        lo = cur[0] if isinstance(cur, list) else None
+                        hi = cur[1] if isinstance(cur, list) else None
+                        ui.number(value=lo, format='%.4g', on_change=_mk(key, sn, 0)
+                                  ).props('dense clearable').style('min-width:0;')
+                        ui.number(value=hi, format='%.4g', on_change=_mk(key, sn, 1)
+                                  ).props('dense clearable').style('min-width:0;')
+                    if has_y2:
+                        cur2 = per_key.get('ylim2')
+                        lo2 = cur2[0] if isinstance(cur2, list) else None
+                        hi2 = cur2[1] if isinstance(cur2, list) else None
+                        ui.number(value=lo2, format='%.4g', on_change=_mk(key, 'ylim2', 0)
+                                  ).props('dense clearable').style('min-width:0;')
+                        ui.number(value=hi2, format='%.4g', on_change=_mk(key, 'ylim2', 1)
+                                  ).props('dense clearable').style('min-width:0;')
+                    else:
+                        ui.element('div')
+                        ui.element('div')
     ctx.cfg_global_lims = _cfg_global_lims
 
 
@@ -2305,15 +2778,15 @@ def _setup_cfg_style(ctx):
             return
         cur_theme = cfg.get('theme', 'custom')
         cur_fs = cfg.get('font_size', 'medium')
-        _btn = 'font-size:11px;padding:4px 10px;border-radius:4px;'
+        _btn = 'font-size:11px;padding:3px 8px;border-radius:3px;'
         _active = 'background:#FF780A;color:#fff;'
         _inactive = 'background:var(--cc-bg-card);color:var(--cc-text-btn);'
+        _lbl = 'font-size:11px;color:var(--cc-text-muted);min-width:46px;flex-shrink:0;'
         with ui.card().classes('w-full').style(_CFG_CARD):
-            ui.label('Style').style('font-size:14px;font-weight:700;margin-bottom:8px;')
-            ui.label('Theme').style(
-                'font-size:12px;color:var(--cc-text-muted);margin-bottom:4px;')
+            ui.label('Style').style('font-size:13px;font-weight:700;margin-bottom:6px;')
             with ui.row().classes('items-center gap-2').style(
-                    'flex-wrap:wrap;margin-bottom:12px;'):
+                    'flex-wrap:wrap;margin-bottom:5px;'):
+                ui.label('Theme:').style(_lbl)
                 for t in THEMES:
                     is_active = t == cur_theme
                     def _on_theme(_, theme=t):
@@ -2322,10 +2795,8 @@ def _setup_cfg_style(ctx):
                     ui.button(t, on_click=_on_theme).style(
                         _btn + (_active if is_active else _inactive)
                     ).props('no-caps dense flat')
-            ui.label('Font size').style(
-                'font-size:12px;color:var(--cc-text-muted);margin-bottom:4px;')
-            with ui.row().classes('items-center gap-2').style(
-                    'flex-wrap:wrap;margin-bottom:12px;'):
+            with ui.row().classes('items-center gap-2').style('flex-wrap:wrap;'):
+                ui.label('Font:').style(_lbl)
                 for name in FONT_SIZE_PRESETS:
                     is_active = name == cur_fs
                     def _on_fs(_, n=name):
@@ -2346,32 +2817,33 @@ def _setup_cfg_label_tables(ctx):
             return
         with ui.card().classes('w-full').style(_CFG_CARD):
             with ui.row().classes('items-center justify-between w-full').style(
-                    'margin-bottom:8px;'):
-                ui.label('Label Tables').style('font-size:14px;font-weight:700;')
-                ui.button('+ Add table',
+                    'margin-bottom:5px;'):
+                ui.label('Label Tables').style('font-size:13px;font-weight:700;')
+                ui.button('+ Add',
                           on_click=ctx._add_label_table).props('flat dense size=sm')
             all_tables = cfg.get('label_tables', [])
             active_name = cfg.get('active_label_table', '')
             table_names = [t.get('name', '') for t in all_tables]
             def on_active_change(e):
                 ctx.draft_config['active_label_table'] = e.value
-            ui.select(
-                options=table_names if table_names else [''],
-                value=active_name if active_name in table_names else (
-                    table_names[0] if table_names else ''),
-                label='Active table',
-                on_change=on_active_change,
-            ).classes('w-64').props('dense outlined')
+            with ui.row().classes('items-center gap-2').style('margin-bottom:5px;'):
+                ui.label('Active:').style('font-size:11px;color:var(--cc-text-muted);flex-shrink:0;')
+                ui.select(
+                    options=table_names if table_names else [''],
+                    value=active_name if active_name in table_names else (
+                        table_names[0] if table_names else ''),
+                    on_change=on_active_change,
+                ).classes('flex-1').props('dense outlined')
             seq_windows = ctx.state.seq_window_entries()
             for lti, ltable in enumerate(all_tables):
                 lt_name = ltable.get('name', '')
                 exp = ui.expansion(lt_name, value=(lti in ctx.lt_open)).classes(
-                    'w-full').style('margin-top:6px;')
+                    'w-full').style('margin-top:4px;')
                 exp.on('update:modelValue', lambda e, idx=lti: (
                     ctx.lt_open.add(idx) if e.args else ctx.lt_open.discard(idx)))
                 with exp:
-                    with ui.row().classes('items-center gap-2').style('margin-bottom:8px;'):
-                        ltn_in = ui.input('Table name', value=lt_name).classes(
+                    with ui.row().classes('items-center gap-2').style('margin-bottom:5px;'):
+                        ltn_in = ui.input('Name', value=lt_name).classes(
                             'flex-1').props('dense outlined')
                         ltn_in.on('blur', lambda e, idx=lti: ctx._set_table_name(
                             idx, e.sender.value))
@@ -2380,20 +2852,20 @@ def _setup_cfg_label_tables(ctx):
                                       on_click=lambda _, idx=lti: ctx._remove_label_table(idx)
                                       ).props('flat dense size=sm color=negative')
                     labels_list = ltable.get('labels', [])
+                    _WR = ('display:grid;grid-template-columns:20px 74px 1fr 86px;'
+                           'gap:2px 5px;align-items:center;')
                     if not seq_windows:
                         ui.label(
                             'No sequence received yet — run an experiment shot to '
                             'populate window list.'
                         ).style('font-size:11px;color:var(--cc-text-faint);font-style:italic;')
                     else:
-                        with ui.row().classes('items-center gap-2').style(
-                                'padding:2px 0;border-bottom:1px solid '
-                                'var(--cc-border-menu);margin-bottom:4px;'):
-                            for hdr, w in [('Win', '28px'), ('Type', '44px'),
-                                           ('Sequence entry', '160px'), ('Label', '')]:
+                        with ui.element('div').style(
+                                _WR + 'border-bottom:1px solid var(--cc-border-menu);'
+                                'padding-bottom:2px;margin-bottom:3px;'):
+                            for hdr in ['#', 'Type', 'Sequence entry', 'Label']:
                                 ui.label(hdr).style(
-                                    'font-size:11px;color:var(--cc-text-muted);'
-                                    + ('min-width:{};'.format(w) if w else ''))
+                                    'font-size:10px;color:var(--cc-text-muted);')
                         fixed_overrides_list = ltable.get('fixed_overrides', [])
                         for win in seq_windows:
                             ti = win['trace_idx']
@@ -2404,22 +2876,22 @@ def _setup_cfg_label_tables(ctx):
                             else:
                                 eff_fixed = win['is_fixed']
                             eff_type = 'fixed' if eff_fixed else 'sweep'
-                            with ui.row().classes('items-center gap-2').style(
-                                    'margin-top:3px;'):
+                            with ui.element('div').style(_WR + 'margin-bottom:1px;'):
                                 ui.label(str(ti)).style(
-                                    'font-size:12px;color:var(--cc-text-dim);min-width:28px;')
+                                    'font-size:11px;color:var(--cc-text-dim);text-align:right;')
                                 ui.select(
                                     options=['sweep', 'fixed'],
                                     value=eff_type,
                                     on_change=lambda e, t_idx=lti, w_idx=ti:
                                         ctx._set_window_fixed(t_idx, w_idx, e.value == 'fixed'),
-                                ).classes('w-20').props('dense outlined')
+                                ).props('dense outlined')
                                 ui.label(win['seq_entry']).style(
-                                    'font-size:11px;color:var(--cc-text-muted);'
-                                    'min-width:160px;font-family:monospace;')
+                                    'font-size:10px;color:var(--cc-text-muted);'
+                                    'font-family:monospace;overflow:hidden;'
+                                    'text-overflow:ellipsis;white-space:nowrap;')
                                 lbl_in = ui.input(
-                                    value=cur_label, placeholder='(no label)'
-                                ).classes('w-28').props('dense outlined')
+                                    value=cur_label, placeholder='—'
+                                ).props('dense outlined')
                                 def _on_lbl(e, t_idx=lti, w_idx=ti):
                                     ctx._set_window_label(t_idx, w_idx, e.sender.value)
                                 lbl_in.on('blur', _on_lbl)
@@ -2439,29 +2911,62 @@ def _setup_cfg_tabs(ctx):
         for ti, tab in enumerate(cfg.get('tabs', [])):
             with ui.card().classes('w-full').style(_CFG_CARD):
                 with ui.row().classes('items-center gap-2 w-full').style(
-                        'margin-bottom:8px;'):
-                    ui.label('Tab name:').style('color:var(--cc-text-dim);font-size:12px;')
-                    ni = ui.input(value=tab['name']).classes('flex-1')
+                        'margin-bottom:5px;'):
+                    ui.label('Tab:').style('color:var(--cc-text-dim);font-size:11px;flex-shrink:0;')
+                    ni = ui.input(value=tab['name']).classes('flex-1').props('dense')
                     ni.on('blur', lambda e, idx=ti: ctx._set_tab_name(idx, e.sender.value))
                     if len(cfg['tabs']) > 1:
-                        ui.button('Remove tab',
+                        ui.button('Remove',
                                   on_click=lambda _, idx=ti: ctx._remove_tab(idx)
                                   ).props('flat dense color=negative size=sm')
                 raw_plots = tab.get('plots', [])
                 plots = [_normalize_plot_item(p) for p in raw_plots]
                 plots = [p for p in plots if p is not None]
+                # Build combined type selector options
+                _all_type_opts = {k: v[0] for k, v in PLOT_REGISTRY.items()}
+                for _db, (_dn, _) in DYNAMIC_PLOT_BUILDERS.items():
+                    _all_type_opts[_db] = _dn
+                # Source options from current state data
+                _src_opts = {s['key']: s['label']
+                             for s in ctx.state.get_math_sources()}
+
                 for pi, plot_item in enumerate(plots):
                     key = plot_item.get('key', '')
+                    base_type = _key_base(key)
+                    dyn_title = _key_label(key) or ''
+                    is_dynamic = base_type in DYNAMIC_PLOT_BUILDERS
+                    type_sel_val = base_type if is_dynamic else key
                     wf = plot_item.get('window_filter')
-                    with ui.element('div').style('margin-bottom:8px;'):
+                    with ui.element('div').style('margin-bottom:5px;'):
                         with ui.row().classes('items-center gap-1'):
                             ui.label('{}.'.format(pi + 1)).style(
                                 'color:var(--cc-text-dim);font-size:12px;min-width:18px;')
+                            def _on_type(e, t=ti, p=pi):
+                                new_base = e.value
+                                item = _normalize_plot_item(
+                                    ctx.draft_config['tabs'][t]['plots'][p]) or {}
+                                if new_base in DYNAMIC_PLOT_BUILDERS:
+                                    cur_lbl = _key_label(item.get('key', '')) or 'Panel'
+                                    item['key'] = '{}:{}'.format(new_base, cur_lbl)
+                                else:
+                                    item['key'] = new_base
+                                    item.pop('window_filter', None)
+                                ctx.draft_config['tabs'][t]['plots'][p] = item
+                                ctx.cfg_tabs.refresh()
                             ui.select(
-                                options={k: v[0] for k, v in PLOT_REGISTRY.items()},
-                                value=key,
-                                on_change=lambda e, t=ti, p=pi: ctx._set_plot(t, p, e.value),
-                            ).classes('flex-1')
+                                options=_all_type_opts,
+                                value=type_sel_val,
+                                on_change=_on_type,
+                            ).style('width:160px;')
+                            if is_dynamic:
+                                def _on_title(e, t=ti, p=pi, b=base_type):
+                                    new_lbl = (e.value or 'Panel').strip()
+                                    item = _normalize_plot_item(
+                                        ctx.draft_config['tabs'][t]['plots'][p]) or {}
+                                    item['key'] = '{}:{}'.format(b, new_lbl)
+                                    ctx.draft_config['tabs'][t]['plots'][p] = item
+                                ui.input(value=dyn_title, label='Title',
+                                         on_change=_on_title).props('dense').style('width:110px;')
                             ui.button('↑', on_click=lambda _, t=ti, p=pi: ctx._move_plot(
                                 t, p, -1)).props('dense flat').set_enabled(pi > 0)
                             ui.button('↓', on_click=lambda _, t=ti, p=pi: ctx._move_plot(
@@ -2469,6 +2974,41 @@ def _setup_cfg_tabs(ctx):
                                     pi < len(plots) - 1)
                             ui.button('✕', on_click=lambda _, t=ti, p=pi: ctx._remove_plot(
                                 t, p)).props('dense flat color=negative')
+
+                        # Source config for correlation / adev panels
+                        if base_type in ('correlation', 'adev'):
+                            with ui.row().classes('items-center gap-2').style(
+                                    'padding-left:22px;margin-top:3px;flex-wrap:wrap;'):
+                                a_cur = plot_item.get('a_key', '')
+                                a_opts = list(_src_opts.keys())
+                                a_disp = {k: v for k, v in _src_opts.items()}
+                                if a_cur and a_cur not in a_disp:
+                                    a_disp[a_cur] = a_cur
+                                def _on_a(e, t=ti, p=pi):
+                                    ctx.draft_config['tabs'][t]['plots'][p]['a_key'] = e.value
+                                ui.select(options=a_disp,
+                                          value=a_cur or (a_opts[0] if a_opts else ''),
+                                          label='Source A (Y)',
+                                          on_change=_on_a).props('dense').style('width:160px;')
+                                if base_type == 'correlation':
+                                    b_cur = plot_item.get('b_key', '')
+                                    b_disp = dict(a_disp)
+                                    def _on_b(e, t=ti, p=pi):
+                                        ctx.draft_config['tabs'][t]['plots'][p]['b_key'] = e.value
+                                    ui.select(options=b_disp,
+                                              value=b_cur or (a_opts[0] if a_opts else ''),
+                                              label='Source B (X)',
+                                              on_change=_on_b).props('dense').style('width:160px;')
+                                if base_type == 'adev':
+                                    tau0_cur = plot_item.get('tau0', 1.0)
+                                    def _on_tau0(e, t=ti, p=pi):
+                                        try:
+                                            ctx.draft_config['tabs'][t]['plots'][p]['tau0'] = float(e.value)
+                                        except Exception:
+                                            pass
+                                    ui.number(value=tau0_cur, label='τ₀ (s)',
+                                              on_change=_on_tau0).props('dense').style('width:90px;')
+
                         if all_draft_labels and key in (
                                 'cavity_trace', 'cavity_freq', 'cavity_phase', 'cavity_amp'):
                             with ui.row().classes('items-center gap-1').style(
@@ -2502,9 +3042,66 @@ def _setup_cfg_tabs(ctx):
                                             item['window_filter'] = cur
                                         ui.checkbox(lbl, value=(lbl in wf),
                                                     on_change=on_lbl_wf).props('dense')
-                        extra = [('ylim2', 'Y2')] if key == 'cavity_freq' else []
-                        for sn, lbl in [('xlim', 'X'), ('ylim', 'Y')] + extra:
-                            ctx._plot_lim_row(ti, pi, sn, lbl)
+                        lim_defs = [('xlim', 'X'), ('ylim', 'Y')]
+                        if key == 'cavity_freq':
+                            lim_defs.append(('ylim2', 'Y2'))
+                        with ui.row().classes('items-center').style(
+                                'padding-left:18px;margin-top:3px;'
+                                'gap:4px 10px;flex-wrap:wrap;'):
+                            for sn, lbl in lim_defs:
+                                _pli = ctx.draft_config['tabs'][ti]['plots'][pi]
+                                if sn not in _pli:
+                                    mode = 'global'; cur = None
+                                elif _pli[sn] is None:
+                                    mode = 'auto'; cur = None
+                                else:
+                                    mode = 'custom'; cur = _pli[sn]
+                                gv = ctx._get_draft_setting(key, sn)
+                                fb = list(gv) if isinstance(gv, list) else [None, None]
+                                lo_val = cur[0] if isinstance(cur, list) else None
+                                hi_val = cur[1] if isinstance(cur, list) else None
+                                with ui.row().classes('items-center gap-1'):
+                                    ui.label(lbl + ':').style(
+                                        'font-size:10px;color:var(--cc-text-muted);min-width:20px;')
+                                    inp_row = ui.row().classes('items-center gap-1')
+
+                                    def _om(v, _t=ti, _p=pi, _s=sn,
+                                            _fb=fb, _ir=inp_row):
+                                        plots = ctx.draft_config['tabs'][_t]['plots']
+                                        if v == 'global':
+                                            plots[_p].pop(_s, None)
+                                        elif v == 'auto':
+                                            plots[_p][_s] = None
+                                        else:
+                                            plots[_p][_s] = list(_fb)
+                                        _ir.visible = (v == 'custom')
+
+                                    ui.select(
+                                        ['global', 'auto', 'custom'], value=mode,
+                                        on_change=lambda e, __om=_om: __om(e.value),
+                                    ).props('dense outlined').style(
+                                        'width:86px;font-size:11px;')
+                                    with inp_row:
+                                        inp_row.visible = mode == 'custom'
+
+                                        def _olo(e, _t=ti, _p=pi, _s=sn):
+                                            plots = ctx.draft_config['tabs'][_t]['plots']
+                                            if _s in plots[_p] and isinstance(plots[_p][_s], list):
+                                                plots[_p][_s][0] = e.value
+
+                                        def _ohi(e, _t=ti, _p=pi, _s=sn):
+                                            plots = ctx.draft_config['tabs'][_t]['plots']
+                                            if _s in plots[_p] and isinstance(plots[_p][_s], list):
+                                                plots[_p][_s][1] = e.value
+
+                                        ui.number(
+                                            value=lo_val, format='%.4g', on_change=_olo,
+                                            label='min',
+                                        ).style('width:72px;min-width:0;').props('dense clearable')
+                                        ui.number(
+                                            value=hi_val, format='%.4g', on_change=_ohi,
+                                            label='max',
+                                        ).style('width:72px;min-width:0;').props('dense clearable')
                 if len(plots) < 9:
                     ui.button('+ Add plot',
                               on_click=lambda _, idx=ti: ctx._add_plot(idx)
@@ -2551,10 +3148,16 @@ def _setup_draft_mutators(ctx):
     def _add_plot(tab_idx):
         all_keys = list(PLOT_REGISTRY.keys())
         existing_keys = {
-            (_normalize_plot_item(p) or {}).get('key')
+            (_normalize_plot_item(p) or {}).get('key', '')
             for p in ctx.draft_config['tabs'][tab_idx]['plots']
         }
-        new_key = next((k for k in all_keys if k not in existing_keys), all_keys[0])
+        # Prefer an unused static key; otherwise create a blank dynamic panel
+        unused = next((k for k in all_keys if k not in existing_keys), None)
+        if unused:
+            new_key = unused
+        else:
+            n = sum(1 for k in existing_keys if _key_base(k) == 'blank')
+            new_key = 'blank:Panel {}'.format(n + 1)
         ctx.draft_config['tabs'][tab_idx]['plots'].append({'key': new_key})
         ctx.cfg_tabs.refresh()
     ctx._add_plot = _add_plot
@@ -2659,7 +3262,7 @@ def _build_plot_area(ctx):
                         with ui.element('div').classes('custom-legend-item'):
                             ui.element('div').classes('custom-legend-swatch').style(
                                 'background:{};'.format(color))
-                            ui.label(name).classes('custom-legend-label')
+                            ui.label(_strip_plotly_latex(name)).classes('custom-legend-label')
             ctx.legend_panel_content = legend_panel_content
             legend_panel_content()
         ctx.legend_panel_el.visible = False
@@ -2775,6 +3378,9 @@ def _build_plot_area(ctx):
         ctx.fit_targets_content = fit_targets_content
         fit_targets_content()
 
+    with ui.element('div').classes('configure-panel') as ctx.math_panel_el:
+        ctx.math_panel_el.visible = False
+
 
 def _build_right_column(ctx):
     with ui.element('div').classes('fit-panel'):
@@ -2821,20 +3427,8 @@ def _build_right_column(ctx):
                              ctx.state.fit_labels[ctx.state.fit_index])
             overlay = ctx.state.fit_overlays.get((tgt['plot_key'], tgt['trace_idx']))
             if ctx.quick_formula_label:
-                tex = overlay.get('formula', '') if overlay else ''
-                # Strip outer $...$ delimiters — KaTeX renderToString takes raw TeX
-                raw_tex = tex[1:-1] if tex.startswith('$') and tex.endswith('$') else tex
-                if raw_tex:
-                    ui.run_javascript(
-                        'try{{'
-                        '  var el=document.getElementById("fit-formula-{id}");'
-                        '  if(el) el.innerHTML=katex.renderToString({tex!r},'
-                        '    {{throwOnError:false,displayMode:false}});'
-                        '}}catch(e){{}}'
-                        .format(id=id(ctx.quick_formula_label), tex=raw_tex)
-                    )
-                else:
-                    ctx.quick_formula_label.content = ''
+                formula = overlay.get('formula', '') if overlay else ''
+                ctx.quick_formula_label.text = formula
             if ctx.quick_result_label:
                 raw = overlay.get('title', 'done') if overlay else 'failed'
                 ctx.quick_result_label.text = raw.replace('<br>', '\n')
@@ -2847,11 +3441,9 @@ def _build_right_column(ctx):
             ui.button('✕', on_click=lambda: ctx.state.clear_all_fits()).props(
                 'flat dense size=sm color=negative').style('min-width:unset;')
 
-        ctx.quick_formula_label = ui.html('').style(
-            'font-size:13px;color:var(--cc-text-dim);'
-            'margin-bottom:2px;min-height:18px;')
-        ctx.quick_formula_label.props(
-            f'id=fit-formula-{id(ctx.quick_formula_label)}')
+        ctx.quick_formula_label = ui.label('').style(
+            'font-size:12px;color:var(--cc-text-dim);font-family:monospace;'
+            'margin-bottom:2px;min-height:16px;')
         ctx.quick_result_label = ui.label('').style(
             'font-size:11px;color:var(--cc-text-dim);font-family:monospace;'
             'word-break:break-all;margin-bottom:2px;min-height:12px;'
@@ -2873,7 +3465,7 @@ def _build_right_column(ctx):
     with ui.element('div').classes('status-panel'):
         ui.label('Status').style('font-weight:700;font-size:12px;margin-bottom:2px;')
         for key in [
-            'Experiment', 'Clock', 'Cavity', 'Shots',
+            'Experiment', 'bLoad', 'tDark', 'Clock', 'Cavity', 'Shots',
             'X axis', 'Fit', 'Updated',
             'Clock file', 'Cavity file', 'Error',
         ]:
@@ -2955,7 +3547,8 @@ def _setup_tab_handlers(ctx):
             for i, name in enumerate(snap['tab_names']):
                 is_active = (i == ctx.local_active_tab
                              and not ctx.configure_active
-                             and not ctx.fit_panel_active)
+                             and not ctx.fit_panel_active
+                             and not ctx.math_panel_active)
                 btn = ui.element('button').classes(
                     'tab-btn tab-btn-active' if is_active else 'tab-btn')
                 btn.on('click', lambda _, idx=i: ctx._select_tab(idx))
@@ -2968,6 +3561,12 @@ def _setup_tab_handlers(ctx):
             with fit_btn:
                 ui.label('⊞ Fit')
             ctx.fit_panel_btn = fit_btn
+            math_cls = 'tab-btn tab-btn-active' if ctx.math_panel_active else 'tab-btn'
+            math_btn = ui.element('button').classes(math_cls)
+            math_btn.on('click', lambda _: ctx._toggle_math_panel())
+            with math_btn:
+                ui.label('∑ Math')
+            ctx.math_panel_btn = math_btn
             cfg_cls = 'tab-btn tab-btn-active' if ctx.configure_active else 'tab-btn'
             cfg_btn = ui.element('button').classes(cfg_cls)
             cfg_btn.on('click', lambda _: ctx._toggle_configure())
@@ -2990,6 +3589,13 @@ def _setup_tab_handlers(ctx):
             ctx._open_fit_panel()
     ctx._toggle_fit_panel = _toggle_fit_panel
 
+    def _toggle_math_panel():
+        if ctx.math_panel_active:
+            ctx._close_math_panel()
+        else:
+            ctx._open_math_panel()
+    ctx._toggle_math_panel = _toggle_math_panel
+
     _rebuild_tab_bar()
 
 
@@ -2999,14 +3605,21 @@ def _setup_panel_handlers(ctx):
         if ctx.configure_active:
             ctx.configure_panel_el.visible = False
             ctx.configure_active = False
+            ctx.plot_wrapper_el.visible = True
         if ctx.fit_panel_active:
             ctx.fit_panel_active = False
             ctx.fit_panel_el.visible = False
+            ctx.plot_wrapper_el.visible = True
+        if ctx.math_panel_active:
+            ctx.math_panel_active = False
+            ctx.math_panel_el.visible = False
             ctx.plot_wrapper_el.visible = True
         for i, btn in enumerate(ctx.tab_buttons):
             btn.classes(replace='tab-btn tab-btn-active' if i == idx else 'tab-btn')
         if ctx.fit_panel_btn:
             ctx.fit_panel_btn.classes(replace='tab-btn')
+        if ctx.math_panel_btn:
+            ctx.math_panel_btn.classes(replace='tab-btn')
         if ctx.configure_btn:
             ctx.configure_btn.classes(replace='tab-btn')
         asyncio.ensure_future(_select_tab_async(idx))
@@ -3030,6 +3643,9 @@ def _setup_panel_handlers(ctx):
         if ctx.fit_panel_active:
             ctx.fit_panel_active = False
             ctx.fit_panel_el.visible = False
+        if ctx.math_panel_active:
+            ctx.math_panel_active = False
+            ctx.math_panel_el.visible = False
         ctx.configure_active = True
         ctx.draft_config = copy.deepcopy(ctx.state.layout_config)
         ctx.lt_open.clear()
@@ -3045,6 +3661,8 @@ def _setup_panel_handlers(ctx):
             btn.classes(replace='tab-btn')
         if ctx.fit_panel_btn:
             ctx.fit_panel_btn.classes(replace='tab-btn')
+        if ctx.math_panel_btn:
+            ctx.math_panel_btn.classes(replace='tab-btn')
         if ctx.configure_btn:
             ctx.configure_btn.classes(replace='tab-btn tab-btn-active')
     ctx._open_configure = _open_configure
@@ -3058,14 +3676,20 @@ def _setup_panel_handlers(ctx):
             btn.classes(replace='tab-btn tab-btn-active' if i == active else 'tab-btn')
         if ctx.fit_panel_btn:
             ctx.fit_panel_btn.classes(replace='tab-btn')
+        if ctx.math_panel_btn:
+            ctx.math_panel_btn.classes(replace='tab-btn')
         if ctx.configure_btn:
             ctx.configure_btn.classes(replace='tab-btn')
+        asyncio.ensure_future(_select_tab_async(active))
     ctx._close_configure = _close_configure
 
     def _open_fit_panel():
         if ctx.configure_active:
             ctx.configure_panel_el.visible = False
             ctx.configure_active = False
+        if ctx.math_panel_active:
+            ctx.math_panel_el.visible = False
+            ctx.math_panel_active = False
         ctx.fit_panel_active = True
         ctx.fit_targets_content.refresh()
         ctx.fit_panel_el.visible = True
@@ -3074,6 +3698,8 @@ def _setup_panel_handlers(ctx):
             btn.classes(replace='tab-btn')
         if ctx.configure_btn:
             ctx.configure_btn.classes(replace='tab-btn')
+        if ctx.math_panel_btn:
+            ctx.math_panel_btn.classes(replace='tab-btn')
         if ctx.fit_panel_btn:
             ctx.fit_panel_btn.classes(replace='tab-btn tab-btn-active')
     ctx._open_fit_panel = _open_fit_panel
@@ -3087,9 +3713,49 @@ def _setup_panel_handlers(ctx):
             btn.classes(replace='tab-btn tab-btn-active' if i == active else 'tab-btn')
         if ctx.fit_panel_btn:
             ctx.fit_panel_btn.classes(replace='tab-btn')
+        if ctx.math_panel_btn:
+            ctx.math_panel_btn.classes(replace='tab-btn')
         if ctx.configure_btn:
             ctx.configure_btn.classes(replace='tab-btn')
+        asyncio.ensure_future(_select_tab_async(active))
     ctx._close_fit_panel = _close_fit_panel
+
+    def _open_math_panel():
+        if ctx.configure_active:
+            ctx.configure_panel_el.visible = False
+            ctx.configure_active = False
+        if ctx.fit_panel_active:
+            ctx.fit_panel_el.visible = False
+            ctx.fit_panel_active = False
+        ctx.math_panel_active = True
+        ctx.math_panel_content.refresh()
+        ctx.math_panel_el.visible = True
+        ctx.plot_wrapper_el.visible = False
+        for btn in ctx.tab_buttons:
+            btn.classes(replace='tab-btn')
+        if ctx.configure_btn:
+            ctx.configure_btn.classes(replace='tab-btn')
+        if ctx.fit_panel_btn:
+            ctx.fit_panel_btn.classes(replace='tab-btn')
+        if ctx.math_panel_btn:
+            ctx.math_panel_btn.classes(replace='tab-btn tab-btn-active')
+    ctx._open_math_panel = _open_math_panel
+
+    def _close_math_panel():
+        ctx.math_panel_active = False
+        ctx.math_panel_el.visible = False
+        ctx.plot_wrapper_el.visible = True
+        active = ctx.local_active_tab
+        for i, btn in enumerate(ctx.tab_buttons):
+            btn.classes(replace='tab-btn tab-btn-active' if i == active else 'tab-btn')
+        if ctx.fit_panel_btn:
+            ctx.fit_panel_btn.classes(replace='tab-btn')
+        if ctx.math_panel_btn:
+            ctx.math_panel_btn.classes(replace='tab-btn')
+        if ctx.configure_btn:
+            ctx.configure_btn.classes(replace='tab-btn')
+        asyncio.ensure_future(_select_tab_async(active))
+    ctx._close_math_panel = _close_math_panel
 
     def _save_configure():
         ctx.state.save_layout(copy.deepcopy(ctx.draft_config))
@@ -3097,6 +3763,261 @@ def _setup_panel_handlers(ctx):
         _close_configure()
         ctx._rebuild_tab_bar()
     ctx._save_configure = _save_configure
+
+
+_MATH_PARAM_LABELS = {
+    ('Exc → φ', 'k'): 'C (contrast)',
+    ('Exc → φ', 'c'): 'b (offset)',
+}
+
+
+def _math_param_summary(recipe):
+    """One-line string of the recipe's non-default parameters."""
+    op = recipe.get('op', '')
+    _, _, params = MATH_OPS.get(op, ('', 1, []))
+    parts = []
+    if 'k' in params:
+        lbl = _MATH_PARAM_LABELS.get((op, 'k'), 'k')
+        parts.append('{}={}'.format(lbl, recipe.get('k', 1.0)))
+    if 'c' in params:
+        lbl = _MATH_PARAM_LABELS.get((op, 'c'), 'c')
+        parts.append('{}={}'.format(lbl, recipe.get('c', 0.0)))
+    if 'N' in params:
+        parts.append('N={}'.format(recipe.get('N_window', 5)))
+    if 'delta_c' in params:
+        parts.append('δc={}MHz'.format(recipe.get('delta_c', 8.0)))
+    if 'g' in params:
+        parts.append('g={}kHz'.format(recipe.get('g_kHz', 5.7)))
+    if 'expr' in params:
+        expr = recipe.get('expr', '')
+        parts.append('"{}"'.format(expr[:20] + ('…' if len(expr) > 20 else '')))
+    return ',  '.join(parts)
+
+
+def _setup_math_panel(ctx):
+    with ctx.math_panel_el:
+        with ui.row().classes('items-center justify-between w-full').style(
+                'margin-bottom:12px;'):
+            ui.label('Math').style('font-size:16px;font-weight:700;')
+            with ui.row().classes('gap-2 items-center'):
+                def _save_math():
+                    ctx.state._save_math_to_layout()
+                    ui.notify('Math channels saved', type='positive', timeout=2000)
+                ui.button('Save', on_click=_save_math).props('flat dense color=positive')
+                ui.button('Close', on_click=lambda: ctx._close_math_panel()).props('flat dense')
+
+        @ui.refreshable
+        def math_panel_content():
+            sources = ctx.state.get_math_sources()
+            source_keys = [s['key'] for s in sources]
+            source_labels = [s['label'] for s in sources]
+            key_to_label = {s['key']: s['label'] for s in sources}
+            label_to_key = {s['label']: s['key'] for s in sources}
+
+            op = ctx._math_op
+            formula, n_traces, params = MATH_OPS.get(op, MATH_OPS['Difference'])
+
+            # ── Builder form ─────────────────────────────────────────────────
+            with ui.card().classes('w-full').style(_CFG_CARD):
+                def _on_op(e):
+                    ctx._math_op = e.value
+                    math_panel_content.refresh()
+                ui.select(options=list(MATH_OPS.keys()), value=op, label='Operation',
+                          on_change=_on_op).props('dense').style('width:100%;margin-bottom:4px;')
+                ui.label(formula).style(
+                    'font-size:11px;color:var(--cc-text-muted);'
+                    'font-family:monospace;margin-bottom:8px;')
+
+                if not source_keys:
+                    ui.label('No data yet — wait for a shot.').style(
+                        'font-size:12px;color:var(--cc-text-muted);')
+                else:
+                    a_key = ctx._math_a_key if ctx._math_a_key in source_keys else source_keys[0]
+                    ctx._math_a_key = a_key
+
+                    def _on_a(e):
+                        ctx._math_a_key = label_to_key.get(e.value, source_keys[0])
+                    ui.select(options=source_labels,
+                              value=key_to_label.get(a_key, source_labels[0]),
+                              label='Trace A', on_change=_on_a,
+                              ).props('dense').style('width:100%;margin-bottom:4px;')
+
+                    if n_traces == 2:
+                        b_default = source_keys[min(1, len(source_keys) - 1)]
+                        b_key = ctx._math_b_key if ctx._math_b_key in source_keys else b_default
+                        ctx._math_b_key = b_key
+
+                        def _on_b(e):
+                            ctx._math_b_key = label_to_key.get(e.value, source_keys[0])
+                        ui.select(options=source_labels,
+                                  value=key_to_label.get(b_key, source_labels[min(1, len(source_labels)-1)]),
+                                  label='Trace B', on_change=_on_b,
+                                  ).props('dense').style('width:100%;margin-bottom:4px;')
+
+                    if params:
+                        with ui.row().classes('gap-3 items-center').style('margin-bottom:4px;flex-wrap:wrap;'):
+                            if 'k' in params:
+                                _k_lbl = _MATH_PARAM_LABELS.get((op, 'k'), 'k')
+                                def _on_k(e):
+                                    try: ctx._math_k = float(e.value)
+                                    except Exception: pass
+                                ui.number(value=ctx._math_k, label=_k_lbl, on_change=_on_k,
+                                          ).props('dense').style('width:110px;')
+                            if 'c' in params:
+                                _c_lbl = _MATH_PARAM_LABELS.get((op, 'c'), 'c')
+                                def _on_c(e):
+                                    try: ctx._math_c = float(e.value)
+                                    except Exception: pass
+                                ui.number(value=ctx._math_c, label=_c_lbl, on_change=_on_c,
+                                          ).props('dense').style('width:110px;')
+                            if 'N' in params:
+                                def _on_n(e):
+                                    try: ctx._math_N = max(1, int(e.value))
+                                    except Exception: pass
+                                ui.number(value=ctx._math_N, label='N (window)', format='%d',
+                                          on_change=_on_n).props('dense').style('width:100px;')
+                            if 'delta_c' in params:
+                                def _on_dc(e):
+                                    try: ctx._math_delta_c = float(e.value)
+                                    except Exception: pass
+                                ui.number(value=ctx._math_delta_c, label='δc (MHz)',
+                                          on_change=_on_dc).props('dense').style('width:100px;')
+                            if 'g' in params:
+                                def _on_g(e):
+                                    try: ctx._math_g_kHz = float(e.value)
+                                    except Exception: pass
+                                ui.number(value=ctx._math_g_kHz, label='g (kHz)',
+                                          on_change=_on_g).props('dense').style('width:100px;')
+                        if 'expr' in params:
+                            def _on_expr(e): ctx._math_expr = e.value or ''
+                            ui.input(value=ctx._math_expr,
+                                     label='Expression  (A, B, x; numpy as np)',
+                                     on_change=_on_expr,
+                                     ).props('dense').style('width:100%;margin-bottom:4px;')
+
+            # ── Output & compute ─────────────────────────────────────────────
+            with ui.card().classes('w-full').style(_CFG_CARD):
+                # Static plots (exclude raw-trace-only panels)
+                out_pk_opts = [k for k in PLOT_REGISTRY
+                               if k not in ('pmt_trace', 'cavity_trace')]
+                # Dynamic panels from all tabs in the current layout
+                for _tab in ctx.state.layout_config.get('tabs', []):
+                    for _pi in _tab.get('plots', []):
+                        _pn = _normalize_plot_item(_pi)
+                        if _pn:
+                            _pk = _pn['key']
+                            if _key_base(_pk) in DYNAMIC_PLOT_BUILDERS and _pk not in out_pk_opts:
+                                out_pk_opts.append(_pk)
+                out_pk_labels = [
+                    PLOT_REGISTRY[k][0] if k in PLOT_REGISTRY
+                    else (_key_label(k) or DYNAMIC_PLOT_BUILDERS.get(_key_base(k), ('',))[0])
+                    for k in out_pk_opts
+                ]
+                out_pk = ctx._math_plot_key if ctx._math_plot_key in out_pk_opts else out_pk_opts[0]
+                ctx._math_plot_key = out_pk
+
+                def _on_plot(e):
+                    idx = out_pk_labels.index(e.value) if e.value in out_pk_labels else 0
+                    ctx._math_plot_key = out_pk_opts[idx]
+
+                with ui.row().classes('gap-3 items-center').style('margin-bottom:6px;'):
+                    def _on_name(e): ctx._math_name = e.value or 'math1'
+                    ui.input(value=ctx._math_name, label='Output name', on_change=_on_name,
+                             ).props('dense').style('width:110px;')
+                    ui.select(options=out_pk_labels, value=PLOT_REGISTRY[out_pk][0],
+                              label='Add to plot', on_change=_on_plot,
+                              ).props('dense').style('width:160px;')
+
+                def _do_compute():
+                    try:
+                        _op = ctx._math_op
+                        _, _n, _ = MATH_OPS.get(_op, ('', 1, []))
+                        _a = ctx._math_a_key or (source_keys[0] if source_keys else None)
+                        _b = ctx._math_b_key or (source_keys[min(1, len(source_keys) - 1)]
+                                                  if len(source_keys) > 1 else _a)
+                        _a_lbl = key_to_label.get(_a, _a or '')
+                        _b_lbl = key_to_label.get(_b, _b or '') if _n == 2 else ''
+                        ctx.state.compute_math_trace(
+                            op=_op, a_key=_a, b_key=_b,
+                            k=ctx._math_k, c=ctx._math_c, N=ctx._math_N,
+                            expr=ctx._math_expr,
+                            name=ctx._math_name or 'math1',
+                            plot_key=ctx._math_plot_key,
+                            delta_c=ctx._math_delta_c, g_kHz=ctx._math_g_kHz,
+                            a_label=_a_lbl, b_label=_b_lbl,
+                        )
+                        math_panel_content.refresh()
+                    except Exception as exc:
+                        ui.notify(str(exc), type='negative', timeout=5000)
+
+                with ui.row().classes('gap-2'):
+                    ui.button('Add / Update', on_click=_do_compute).props(
+                        'color=primary dense size=sm')
+                    ui.button('Clear all', on_click=lambda: (
+                        ctx.state.clear_math_traces(),
+                        math_panel_content.refresh(),
+                    )).props('flat dense size=sm color=negative')
+
+            # ── Saved channels ───────────────────────────────────────────────
+            if ctx.state.math_traces:
+                with ui.card().classes('w-full').style(_CFG_CARD):
+                    ui.label('Math channels').style(
+                        'font-size:12px;font-weight:600;margin-bottom:6px;')
+                    sources_dict = ctx.state._get_raw_sources()
+                    for mt in list(ctx.state.math_traces):
+                        enabled = mt.get('enabled', True)
+                        plot_title = PLOT_REGISTRY.get(mt['plot_key'], (mt['plot_key'],))[0]
+
+                        # try to get current result stats
+                        n_pts, last_val = '?', '?'
+                        try:
+                            _, yy = ctx.state._compute_math_result(mt, sources_dict)
+                            valid = yy[np.isfinite(yy)]
+                            n_pts = str(len(yy))
+                            last_val = '{:.4g}'.format(valid[-1]) if len(valid) else 'NaN'
+                        except Exception:
+                            pass
+
+                        # row 1: toggle + name + delete
+                        with ui.row().classes('items-center gap-2').style('margin-bottom:1px;'):
+                            _col = 'positive' if enabled else 'grey'
+                            ui.button('●' if enabled else '○',
+                                      on_click=lambda _, n=mt['name']: (
+                                          ctx.state.toggle_math_trace(n),
+                                          math_panel_content.refresh(),
+                                      )).props('flat dense size=xs color={}'.format(_col)).style(
+                                'min-width:unset;font-size:14px;')
+                            ui.label(mt['name']).style(
+                                'font-size:12px;font-weight:600;flex:1;'
+                                + ('color:var(--cc-text-muted);' if not enabled else ''))
+                            ui.label('→ ' + plot_title).style(
+                                'font-size:11px;color:var(--cc-text-muted);')
+                            ui.button('✕',
+                                      on_click=lambda _, n=mt['name']: (
+                                          ctx.state.remove_math_trace(n),
+                                          math_panel_content.refresh(),
+                                      )).props('flat dense size=xs color=negative').style(
+                                'min-width:unset;')
+
+                        # row 2: op + sources
+                        a_lbl = mt.get('a_label') or mt.get('a_key', '')
+                        b_lbl = mt.get('b_label') or mt.get('b_key', '')
+                        _, _nt, _ = MATH_OPS.get(mt['op'], ('', 1, []))
+                        src_str = a_lbl + (' ,  ' + b_lbl if _nt == 2 and b_lbl else '')
+                        ui.label('  {} : {}'.format(mt['op'], src_str)).style(
+                            'font-size:11px;color:var(--cc-text-dim);padding-left:28px;')
+
+                        # row 3: params + stats
+                        psum = _math_param_summary(mt)
+                        info = 'n={}  last={}'.format(n_pts, last_val)
+                        if psum:
+                            info = psum + '   |   ' + info
+                        ui.label('  ' + info).style(
+                            'font-size:10px;color:var(--cc-text-muted);'
+                            'padding-left:28px;margin-bottom:6px;font-family:monospace;')
+
+        ctx.math_panel_content = math_panel_content
+        math_panel_content()
 
 
 def _init_configure_content(ctx):
@@ -3130,6 +4051,8 @@ async def _page_tick(ctx):
         'on' if connected.get('cavity_probe_pico') else 'off',
     ))
     _upd(ctx.status_rows['Experiment'], snap['expt'])
+    _upd(ctx.status_rows['bLoad'], snap['b_load'])
+    _upd(ctx.status_rows['tDark'], snap['t_dark'])
     _upd(ctx.status_rows['Clock'],
          'connected' if connected.get('clock_pico') else 'offline')
     _upd(ctx.status_rows['Cavity'],
@@ -3214,6 +4137,7 @@ def build_page():
     _setup_tab_handlers(ctx)
     _setup_panel_handlers(ctx)
     _init_configure_content(ctx)
+    _setup_math_panel(ctx)
     _setup_timer(ctx)
     ui.run_javascript(_page_theme_js(ctx.state.layout_config.get('theme', 'custom')))
 

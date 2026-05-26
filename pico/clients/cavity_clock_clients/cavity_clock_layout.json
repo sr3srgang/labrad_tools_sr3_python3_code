@@ -1,7 +1,7 @@
 {
   "label_tables": [
     {
-      "name": "Test2",
+      "name": "ClockComparison",
       "sweep": {
         "Pre": 0,
         "Post": 1,
@@ -20,14 +20,14 @@
         "2",
         "3",
         "4",
-        "5",
-        "6",
-        "7",
-        "8",
-        "9",
-        "10",
-        "11",
-        "12",
+        "g_A^f",
+        "g_A^s",
+        "g_B^f",
+        "g_B^s",
+        "e_A^f",
+        "e_A^s",
+        "e_B^f",
+        "e_B^s",
         "13"
       ],
       "fixed_overrides": [
@@ -37,7 +37,7 @@
       ]
     }
   ],
-  "active_label_table": "Table 1",
+  "active_label_table": "ClockComparison",
   "tabs": [
     {
       "name": "Clock & Cavity",
@@ -81,11 +81,15 @@
         },
         {
           "key": "cavity_freq",
+          "ylim": [
+            0.0,
+            200000.0
+          ],
           "window_filter": [
-            "5",
-            "6",
-            "7",
-            "8"
+            "g_A^s",
+            "g_B^s",
+            "e_A^s",
+            "e_B^s"
           ]
         },
         {
@@ -116,6 +120,14 @@
         },
         {
           "key": "cavity_phase"
+        }
+      ]
+    },
+    {
+      "name": "Clock",
+      "plots": [
+        {
+          "key": "math_out"
         }
       ]
     }
@@ -174,5 +186,23 @@
   "legend_pos": "outer right",
   "show_legend": true,
   "legend_position": "inner_top_left",
-  "show_fit": true
+  "show_fit": true,
+  "math_traces": [
+    {
+      "name": "\\phi_{PMT}",
+      "plot_key": "math_out",
+      "op": "Exc \u2192 \u03c6",
+      "a_key": "pmt_exc:0",
+      "b_key": "pmt_atom:PMT excited",
+      "k": 0.86,
+      "c": 0.0,
+      "N_window": 5,
+      "expr": "A - B",
+      "delta_c": 8.0,
+      "g_kHz": 5.7,
+      "enabled": true,
+      "a_label": "PMT excitation",
+      "b_label": ""
+    }
+  ]
 }

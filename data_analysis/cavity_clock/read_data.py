@@ -56,6 +56,20 @@ def sweep_params(update):
             return None, None
 
 
+def get_conductor_params(path, keys, str_end='.clock_pico.hdf5'):
+    """Read specified keys from the conductor JSON for the given shot path."""
+    shot_num, folder_path = get_shot_num(path, str_end)
+    if shot_num is None:
+        return {}
+    f_name = '{}.conductor.json'.format(shot_num - 1)
+    try:
+        with open(os.path.join(folder_path, f_name)) as f:
+            c_json = json.load(f)
+        return {k: c_json[k] for k in keys if k in c_json}
+    except Exception:
+        return {}
+
+
 # Reading in pico files for pmt
 # Cavity fitting functions located in MM_plotter_package
 """ def get_cavity_data(abs_data_path, trace='gnd'):
